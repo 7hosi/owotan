@@ -1,38 +1,138 @@
 name: Build Chrome Extension
 
 on:
+  schedule:
+    # Check AuroraWright/owotan for new releases every 6 hours
+    - cron: "0 */6 * * *"
   workflow_dispatch:
     inputs:
       ref:
-        description: "Upstream AuroraWright/owotan tag or branch to build (e.g. 20261109.8)"
-        required: true
-        default: "20261109.8"
+        description: "Upstream AuroraWright/owotan tag or branch (leave blank for latest release)"
+        required: false
+        default: ""
+        type: string
       release_tag:
-        description: "Tag name for the 7hosi/owotan GitHub release"
-        required: true
-        default: "20261109.8"
+        description: "Tag name for the GitHub release (defaults to ref)"
+        required: false
+        default: ""
+        type: string
       manifest_version:
-        description: "Chrome manifest version (1-4 dot-separated ints <= 65535, e.g. 2026.1109.8)"
-        required: true
-        default: "2026.1109.8"
+        description: "Chrome manifest version (auto-derived from release tag if blank)"
+        required: false
+        default: ""
+        type: string
+      force:
+        description: "Rebuild and replace the release even if the tag already exists"
+        required: false
+        default: false
+        type: boolean
 
-permissions:
-  contents: write
+permissions: {}
+
+concurrency:
+  group: build-chrome
+  cancel-in-progress: false
 
 jobs:
-  build:
+  check:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      ref: ${{ steps.resolve.outputs.ref }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      manifest_version: ${{ steps.resolve.outputs.manifest_version }}
     steps:
-      - name: Checkout target ref
+      - name: Check upstream release
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_REPO: AuroraWright/owotan
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_MANIFEST_VERSION: ${{ inputs.manifest_version }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+
+          ref="$INPUT_REF"
+          if [ -z "$ref" ]; then
+            ref="$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name')"
+          fi
+
+          release_tag="${INPUT_RELEASE_TAG:-$ref}"
+
+          manifest_version="$INPUT_MANIFEST_VERSION"
+          if [ -z "$manifest_version" ]; then
+            manifest_version="$(python3 - "$release_tag" <<'PY'
+          import re
+          import sys
+
+          tag = sys.argv[1].strip()
+          m = re.fullmatch(r"v?(\d{4})(\d{4})(?:\.(\d+(?:\.\d+)*))?", tag)
+          if m:
+              parts = [int(m.group(1)), int(m.group(2))]
+              if m.group(3):
+                  parts.extend(int(p) for p in m.group(3).split("."))
+          else:
+              m2 = re.fullmatch(r"v?(\d+(?:\.\d+){0,3})", tag)
+              if not m2:
+                  sys.exit(f"Could not derive Chrome manifest_version from '{tag}'; pass manifest_version explicitly.")
+              parts = [int(p) for p in m2.group(1).split(".")]
+
+          if not (1 <= len(parts) <= 4) or any(not (0 <= p <= 65535) for p in parts):
+              sys.exit(f"Derived manifest_version '{'.'.join(map(str, parts))}' is invalid for Chrome.")
+
+          print(".".join(map(str, parts)))
+          PY
+            )"
+          fi
+
+          status="$(curl -sS -o /dev/null -w "%{http_code}" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${release_tag}")"
+
+          if [ "$status" = "200" ] && [ "$INPUT_FORCE" != "true" ]; then
+            echo "Release ${release_tag} already exists in ${GITHUB_REPOSITORY}; skipping build."
+            should_build="false"
+          elif [ "$status" = "200" ] || [ "$status" = "404" ]; then
+            echo "Will build ${UPSTREAM_REPO}@${ref} -> release ${release_tag} (manifest ${manifest_version})."
+            should_build="true"
+          else
+            echo "Unexpected HTTP status ${status} checking release ${release_tag}." >&2
+            exit 1
+          fi
+
+          {
+            echo "should_build=${should_build}"
+            echo "ref=${ref}"
+            echo "release_tag=${release_tag}"
+            echo "manifest_version=${manifest_version}"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout upstream ref
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
-          fetch-depth: 0
+          repository: AuroraWright/owotan
+          ref: ${{ needs.check.outputs.ref }}
+          fetch-depth: 1
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version-file: package.json
+          cache: npm
 
       - name: Install Ninja
         run: sudo apt-get update && sudo apt-get install -y ninja-build
@@ -55,7 +155,9 @@ jobs:
         run: npm run license-report:html
 
       - name: Build Chrome extension
-        run: npm run build -- --target chrome --version "${{ inputs.manifest_version }}"
+        env:
+          MANIFEST_VERSION: ${{ needs.check.outputs.manifest_version }}
+        run: npm run build -- --target chrome --version "$MANIFEST_VERSION"
 
       - name: Package release asset
         run: |
@@ -65,10 +167,14 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          REF: ${{ needs.check.outputs.ref }}
+          RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
+          MANIFEST_VERSION: ${{ needs.check.outputs.manifest_version }}
         run: |
-          gh release delete "${{ inputs.release_tag }}" --yes || true
-          gh release create "${{ inputs.release_tag }}" \
+          gh release delete "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
+          gh release create "$RELEASE_TAG" \
             builds/owotan-chrome.zip \
-            --target "${{ github.sha }}" \
-            --title "OwOtan ${{ inputs.release_tag }} (Chrome build)" \
-            --notes "Unmodified Chrome build of AuroraWright/owotan (${{ inputs.ref }}, manifest version ${{ inputs.manifest_version }}) for Kimochi."
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "OwOtan $RELEASE_TAG (Chrome build)" \
+            --notes "Unmodified Chrome build of AuroraWright/owotan ($REF, manifest version $MANIFEST_VERSION)."
